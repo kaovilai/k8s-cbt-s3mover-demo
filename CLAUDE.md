@@ -109,15 +109,18 @@ kubectl get snapshotmetadataservices -A
 ```bash
 cd tools/cbt-backup
 
+# Run create in-cluster with the PVC at /dev/xvda and S3_ACCESS_KEY/S3_SECRET_KEY set
+
 # Full backup (uses GetMetadataAllocated)
-./cbt-backup create --pvc block-writer-data --namespace cbt-demo
+./cbt-backup create --pvc block-writer-data --namespace cbt-demo --device /dev/xvda
 
 # Incremental backup (uses GetMetadataDelta)
 ./cbt-backup create \
   --pvc block-writer-data \
-  --snapshot block-snapshot-2 \
-  --base-snapshot block-snapshot-1 \
-  --namespace cbt-demo
+  --snapshot backup-2 \
+  --base-snapshot backup-1 \
+  --namespace cbt-demo \
+  --device /dev/xvda
 
 # List backups from S3
 ./cbt-backup list
@@ -125,6 +128,7 @@ cd tools/cbt-backup
 # Use custom S3 endpoint
 ./cbt-backup create \
   --pvc my-pvc \
+  --device /dev/xvda \
   --s3-endpoint my-minio:9000 \
   --s3-bucket my-bucket
 ```
@@ -230,7 +234,7 @@ The CSI driver deployment follows the upstream external-snapshot-metadata integr
 
 The CBT functionality is in `tools/cbt-backup/pkg/metadata/cbt_client.go`:
 
-1. **Connection**: Establishes gRPC connection to CSI driver socket at `unix:///csi/csi.sock`
+1. **Connection**: Discovers the endpoint from the SnapshotMetadataService CR (override with `--cbt-endpoint`) and connects over TLS
 2. **GetAllocatedBlocks**: Retrieves VolumeSnapshot → VolumeSnapshotContent → CSI handle → calls GetMetadataAllocated RPC
 3. **GetDeltaBlocks**: Gets both base and target CSI handles → calls GetMetadataDelta RPC with handles (not names)
 4. **Streaming**: Both RPCs return streaming responses that are collected into BlockMetadata lists

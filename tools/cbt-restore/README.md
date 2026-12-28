@@ -127,12 +127,14 @@ metadata:
   name: cbt-restore
   namespace: cbt-demo
 spec:
+  backoffLimit: 0
   template:
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       containers:
       - name: restore
         image: cbt-restore:latest
+        imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/cbt-restore
         - restore
@@ -143,14 +145,22 @@ spec:
           valueFrom:
             secretKeyRef:
               name: minio-credentials
-              key: access-key
+              key: root-user
         - name: S3_SECRET_KEY
           valueFrom:
             secretKeyRef:
               name: minio-credentials
-              key: secret-key
+              key: root-password
+        volumeDevices:
+        - name: restore-volume
+          devicePath: /dev/xvda
         securityContext:
           privileged: true
+          runAsUser: 0
+      volumes:
+      - name: restore-volume
+        persistentVolumeClaim:
+          claimName: restored-data  # see manifests/backup-restore/restore-pvc.yaml
 ```
 
 ## Development

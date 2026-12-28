@@ -38,17 +38,24 @@ docker build -t cbt-backup:latest .
 
 ### Create a Backup
 
+These commands assume the in-cluster environment described in
+[Running in Kubernetes](#running-in-kubernetes), where the PVC is attached at `/dev/xvda`
+and `S3_ACCESS_KEY`/`S3_SECRET_KEY` are set. Outside a cluster, `create` also needs
+`--kubeconfig`.
+
 ```bash
 # Full backup
 ./cbt-backup create \
   --pvc block-writer-data \
-  --namespace cbt-demo
+  --namespace cbt-demo \
+  --device /dev/xvda
 
 # Incremental backup
 ./cbt-backup create \
   --pvc block-writer-data \
   --base-snapshot block-snapshot-1 \
-  --namespace cbt-demo
+  --namespace cbt-demo \
+  --device /dev/xvda
 ```
 
 ### Base Snapshot Requirement
@@ -74,8 +81,8 @@ in the API; it does not remove the driver's requirement that the snapshot itself
 
 - `--namespace, -n`: Kubernetes namespace (default: "cbt-demo")
 - `--s3-endpoint, -e`: S3 endpoint (default: "minio.cbt-demo.svc.cluster.local:9000")
-- `--s3-access-key, -a`: S3 access key (default: "minioadmin")
-- `--s3-secret-key, -k`: S3 secret key (default: "minioadmin123")
+- `--s3-access-key, -a`: S3 access key (default: `S3_ACCESS_KEY` environment variable; empty if unset)
+- `--s3-secret-key, -k`: S3 secret key (default: `S3_SECRET_KEY` environment variable; empty if unset)
 - `--s3-bucket, -B`: S3 bucket name (default: "snapshots")
 - `--s3-use-ssl`: Use SSL for S3 connections (default: false)
 
@@ -153,27 +160,52 @@ s3://snapshots/
 The Job must run privileged as root to open the raw block device. The image
 itself keeps its non-root default (UID 1000). See
 [`manifests/backup-restore/backup-job.yaml`](../../manifests/backup-restore/backup-job.yaml)
-for the working manifest.
+for the working manifest. It requires the service account and RBAC in
+[`manifests/backup-restore/rbac.yaml`](../../manifests/backup-restore/rbac.yaml).
 
 ```yaml
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: backup-postgres
+  name: cbt-backup
   namespace: cbt-demo
 spec:
+  backoffLimit: 0
   template:
     spec:
-      serviceAccountName: cbt-backup
+      serviceAccountName: cbt-backup-sa
+      restartPolicy: Never
       containers:
       - name: backup
         image: cbt-backup:latest
+        imagePullPolicy: IfNotPresent
         command:
-        - /cbt-backup
+        - /usr/local/bin/cbt-backup
         - create
         - --pvc=block-writer-data
         - --namespace=cbt-demo
-      restartPolicy: OnFailure
+        - --device=/dev/xvda
+        env:
+        - name: S3_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: minio-credentials
+              key: root-user
+        - name: S3_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: minio-credentials
+              key: root-password
+        volumeDevices:
+        - name: data-volume
+          devicePath: /dev/xvda
+        securityContext:
+          privileged: true
+          runAsUser: 0
+      volumes:
+      - name: data-volume
+        persistentVolumeClaim:
+          claimName: block-writer-data
 ```
 
 ## Development

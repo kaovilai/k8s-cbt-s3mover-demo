@@ -231,83 +231,65 @@ kubectl get volumesnapshot,volumesnapshotcontent -n cbt-demo
 
 ### Manual Steps
 
-1. **Create first snapshot** (full backup)
+The backup and restore tools read and write raw block devices, so run them as
+in-cluster Jobs. These steps assume the Minikube setup above.
+
+First, build and load the tool images and create the backup RBAC:
+
+```bash
+minikube image build --profile cbt-demo -t cbt-backup:latest tools/cbt-backup
+minikube image build --profile cbt-demo -t cbt-restore:latest tools/cbt-restore
+kubectl apply -f manifests/backup-restore/rbac.yaml
+```
+
+1. **Full backup** (the tool creates the VolumeSnapshot `backup-1`)
    ```bash
-   kubectl create -f - <<EOF
-   apiVersion: snapshot.storage.k8s.io/v1
-   kind: VolumeSnapshot
-   metadata:
-     name: block-snapshot-1
-     namespace: cbt-demo
-   spec:
-     volumeSnapshotClassName: csi-hostpath-snapclass
-     source:
-       persistentVolumeClaimName: block-writer-data
-   EOF
+   # Release the ReadWriteOnce PVC for the backup Job
+   kubectl delete pod block-writer -n cbt-demo
+   sed 's/- create$/&\
+           - --snapshot=backup-1/' manifests/backup-restore/backup-job.yaml | kubectl apply -f -
+   kubectl wait --for=condition=Complete job/cbt-backup -n cbt-demo --timeout=660s
+   kubectl logs job/cbt-backup -n cbt-demo
    ```
 
-2. **Backup snapshot 1**
+2. **Write more data to block device**
    ```bash
-   # This creates snapshot and uploads metadata (CBT APIs functional)
-   cd tools/cbt-backup
-   go build -o cbt-backup ./cmd
-   ./cbt-backup create --pvc block-writer-data \
-     --snapshot block-snapshot-1
-   ```
+   # Start block-writer again
+   ./scripts/03-deploy-workload.sh
 
-3. **Write more data to block device**
-   ```bash
    # Write random data at different block offsets (incremental changes)
    kubectl exec -n cbt-demo block-writer -- dd if=/dev/urandom of=/dev/xvda bs=4K count=1 seek=15 conv=notrunc
    kubectl exec -n cbt-demo block-writer -- dd if=/dev/urandom of=/dev/xvda bs=4K count=1 seek=17 conv=notrunc
    kubectl exec -n cbt-demo block-writer -- dd if=/dev/urandom of=/dev/xvda bs=4K count=1 seek=19 conv=notrunc
    ```
 
-4. **Create second snapshot** (incremental)
-   ```bash
-   kubectl create -f - <<EOF
-   apiVersion: snapshot.storage.k8s.io/v1
-   kind: VolumeSnapshot
-   metadata:
-     name: block-snapshot-2
-     namespace: cbt-demo
-   spec:
-     volumeSnapshotClassName: csi-hostpath-snapclass
-     source:
-       persistentVolumeClaimName: block-writer-data
-   EOF
-   ```
-
-5. **Incremental backup** (only changed blocks)
-   ```bash
-   # This uses GetMetadataDelta() to find changed blocks
-   cd tools/cbt-backup
-   ./cbt-backup create --pvc block-writer-data \
-     --snapshot block-snapshot-2 \
-     --base-snapshot block-snapshot-1
-   ```
-
-6. **Simulate disaster**
+3. **Incremental backup** (only changed blocks, using `GetMetadataDelta()`)
    ```bash
    kubectl delete pod block-writer -n cbt-demo
+   kubectl delete job cbt-backup -n cbt-demo --ignore-not-found
+   sed 's/- create$/&\
+           - --snapshot=backup-2\
+           - --base-snapshot=backup-1/' manifests/backup-restore/backup-job.yaml | kubectl apply -f -
+   kubectl wait --for=condition=Complete job/cbt-backup -n cbt-demo --timeout=660s
+   kubectl logs job/cbt-backup -n cbt-demo
+   ```
+
+4. **Simulate disaster**
+   ```bash
    kubectl delete pvc block-writer-data -n cbt-demo
    ```
 
-7. **Restore from backups**
+5. **Restore from backups** into a new PVC, `restored-data`
    ```bash
-   cd tools/cbt-restore
-   go build -o cbt-restore ./cmd
-
-   # Plan a restore (dry-run)
-   ./cbt-restore plan --snapshot block-snapshot-2
-
-   # Restore to a block device
-   ./cbt-restore restore --snapshot block-snapshot-2 --device /dev/xvda
-
-   # In-place restore: zero the volume extent first so unallocated blocks
-   # do not keep stale data from the previous use of the device
-   ./cbt-restore restore --snapshot block-snapshot-2 --device /dev/xvda --zero-device
+   kubectl apply -f manifests/backup-restore/restore-pvc.yaml
+   sed 's/--snapshot=block-snapshot-1/--snapshot=backup-2/' \
+     manifests/backup-restore/restore-job.yaml | kubectl apply -f -
+   kubectl wait --for=condition=Complete job/cbt-restore -n cbt-demo --timeout=660s
+   kubectl logs job/cbt-restore -n cbt-demo
    ```
+
+   For an in-place restore onto a previously used volume, add `--zero-device` to the
+   restore command so unallocated blocks do not keep stale data.
 
 ## 🔧 Tools
 
@@ -327,11 +309,14 @@ A Go-based tool that:
 cd tools/cbt-backup
 go build -o cbt-backup ./cmd
 
+# These examples assume an in-cluster pod with the PVC attached at /dev/xvda and
+# S3_ACCESS_KEY/S3_SECRET_KEY set (see Manual Steps above)
+
 # Full backup
-./cbt-backup create --pvc my-pvc --snapshot snap-1
+./cbt-backup create --pvc my-pvc --snapshot snap-1 --device /dev/xvda
 
 # Incremental backup (uses CSI snapshot handle internally)
-./cbt-backup create --pvc my-pvc --snapshot snap-2 --base-snapshot snap-1
+./cbt-backup create --pvc my-pvc --snapshot snap-2 --base-snapshot snap-1 --device /dev/xvda
 
 # List backups
 ./cbt-backup list
@@ -339,9 +324,10 @@ go build -o cbt-backup ./cmd
 
 **Implementation Note**: This tool uses the CSI snapshot handle
 (from `VolumeSnapshotContent.Status.SnapshotHandle`) for incremental backups, following
-the API changes in kubernetes-csi/external-snapshot-metadata PR #180. This allows computing
-deltas even after the base VolumeSnapshot object has been deleted, enabling more flexible
-snapshot retention policies.
+the API changes in kubernetes-csi/external-snapshot-metadata PR #180. The API therefore
+no longer requires the base VolumeSnapshot object, but this tool still resolves the handle
+from it, so the base snapshot must exist at backup time (see the
+[Base Snapshot Requirement](tools/cbt-backup/README.md#base-snapshot-requirement)).
 
 ### Restore Tool (`cbt-restore`)
 
@@ -961,7 +947,7 @@ This removes:
 
 ### Reset Demo
 
-To start fresh without deleting the cluster:
+To start fresh with a new Minikube cluster (`cleanup.sh` deletes the existing one):
 ```bash
 ./scripts/cleanup.sh
 ./scripts/00-setup-cluster.sh
